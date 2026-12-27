@@ -1,7 +1,7 @@
 /**
 * @description 多规则独立配置的多平台消息转发：自动识别并转发图片、视频、语音、文件消息，合并转发的聊天记录展开成文字
 * @team jingshui
-* @author seven（优化图片消息处理和格式）
+* @author seven
 * @platform tgBot qq ssh HumanTG wxQianxun wxXyo wechaty wxQianxunPro wecomapp wxWorkApp agentWechat
  * @version 5.6.3-stable
 * @name 消息转发

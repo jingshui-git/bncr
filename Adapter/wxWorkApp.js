@@ -8,6 +8,7 @@
  * @public true
  * @disable false
  * @priority 2
+ * @classification ["适配器"]
  */
 
 const crypto = require('crypto');
