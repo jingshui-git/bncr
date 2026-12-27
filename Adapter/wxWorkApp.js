@@ -1,10 +1,11 @@
 /**
  * @author ChatGPT
+ * @team jingshui
  * @name wxWorkApp
- * @version 1.0.1-stable
- * @description 企业微信自建应用适配器：支持回调校验、文本接收、文本/Markdown/图片/语音/视频/文件发送、应用消息撤回
+ * @version 1.1.0-stable
+ * @description 企业微信自建应用适配器：支持回调校验、文本接收、文本/Markdown/图片/语音/视频/文件发送（超长文本自动分段）、应用消息撤回
  * @adapter true
- * @public false
+ * @public true
  * @disable false
  * @priority 2
  */
@@ -13,6 +14,34 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
+// 接收到的媒体下载到这里（与“消息转发.js”共用，由该插件定期清理过期文件），单个文件最大 25MB
+const TEMP_MEDIA_DIR = '/bncr/BncrData/temp_images';
+const MAX_TEMP_MEDIA_BYTES = 25 * 1024 * 1024;
+// 企业微信单条消息的内容上限（字节），超出部分会被截断
+const TEXT_LIMITS = { text: 2048, markdown: 4096 };
+
+// 按字节上限切段：不在一个字符中间断开，尽量在换行处断开；各段拼起来与原文完全一致
+function splitByBytes(text, maxBytes) {
+  const chars = Array.from(String(text));
+  const sizes = chars.map(ch => Buffer.byteLength(ch, 'utf8'));
+  const parts = [];
+  let i = 0;
+  while (i < chars.length) {
+    let bytes = 0;
+    let j = i;
+    let lastBreak = -1;
+    while (j < chars.length && bytes + sizes[j] <= maxBytes) {
+      if (chars[j] === '\n') lastBreak = j;
+      bytes += sizes[j];
+      j++;
+    }
+    if (j < chars.length && lastBreak > i) j = lastBreak + 1;
+    parts.push(chars.slice(i, j).join(''));
+    i = j;
+  }
+  return parts;
+}
+
 const jsonSchema = BncrCreateSchema.object({
   enable: BncrCreateSchema.boolean()
     .setTitle('是否开启适配器')
@@ -20,7 +49,7 @@ const jsonSchema = BncrCreateSchema.object({
     .setDefault(false),
   routePath: BncrCreateSchema.string()
     .setTitle('回调路由')
-    .setDescription('只填路径，例如 /api/bot/wxWorkApp；误填完整URL时会自动提取 pathname')
+    .setDescription('只填路径，例如 /api/bot/wxWorkApp；误填完整URL时会自动提取 pathname。企业微信后台「接收消息」里的 URL 填：http://<这台机器的IP>:9090 + 这个路径')
     .setDefault('/api/bot/wxWorkApp'),
   testMode: BncrCreateSchema.boolean()
     .setTitle('测试模式')
@@ -58,6 +87,10 @@ const jsonSchema = BncrCreateSchema.object({
     .setTitle('是否打印明文回调 XML')
     .setDescription('排障时可开启，生产环境建议关闭')
     .setDefault(false),
+  downloadMediaOnReceive: BncrCreateSchema.boolean()
+    .setTitle('接收时下载媒体')
+    .setDescription('收到图片/语音/视频/文件时，用临时素材接口把媒体下载到本地（temp_images 目录），转发插件才能把它作为原文件发出去；关闭后这类消息只剩文字提示')
+    .setDefault(true),
   debugLog: BncrCreateSchema.boolean()
     .setTitle('是否打印调试日志')
     .setDescription('开启后打印URL验证、发送数据、发送响应等调试日志；生产环境建议关闭')
@@ -165,10 +198,13 @@ module.exports = async () => {
 
         const msgType = String(pick(msg, ['MsgType', 'msgtype']) || '').toLowerCase();
         const userId = String(pick(msg, ['FromUserName', 'fromusername']) || '');
-        const text = toBncrTextMessage(msg, msgType);
-
-        if (!text) return res.send('success');
         if (msgType !== 'text' && !cfg.receiveNonText) return res.send('success');
+
+        // 先应答再处理：下载媒体可能较慢，企业微信等不到应答会重复推送同一条消息
+        res.send('success');
+
+        const text = await toBncrTextMessage(msg, msgType);
+        if (!text) return;
 
         const msgInfo = {
           userId,
@@ -182,18 +218,34 @@ module.exports = async () => {
           raw: msg,
         };
 
-        adapter.receive(msgInfo);
-        return res.send('success');
+        try {
+          adapter.receive(msgInfo);
+        } catch (err) {
+          console.error('[wxWorkApp] 处理消息异常:', err);
+        }
       } catch (err) {
         console.error('[wxWorkApp] 接收消息失败:', err);
-        return res.send('success');
+        if (!res.headersSent) return res.send('success');
       }
     }
   );
 
   adapter.reply = async function reply(replyInfo = {}) {
     const body = await buildSendBody(replyInfo);
-    return sendMsg(body);
+    // 文本 / markdown 超过企业微信单条上限时分段发送（超出的部分企业微信会直接截断），返回最后一条的消息 ID
+    const limit = TEXT_LIMITS[body.msgtype];
+    const content = body.msgtype === 'text' ? body.text?.content : body.msgtype === 'markdown' ? body.markdown?.content : '';
+    const parts = limit && Buffer.byteLength(String(content ?? ''), 'utf8') > limit ? splitByBytes(String(content), limit) : null;
+    if (!parts) return sendMsg(body);
+    console.log(`[wxWorkApp] 内容超过单条上限（${limit} 字节），分 ${parts.length} 条发送`);
+    let last;
+    for (const part of parts) {
+      const piece = { ...body };
+      if (body.msgtype === 'text') piece.text = { ...body.text, content: part };
+      else piece.markdown = { ...body.markdown, content: part };
+      last = await sendMsg(piece);
+    }
+    return last;
   };
 
   adapter.push = async function push(replyInfo = {}) {
@@ -221,7 +273,10 @@ module.exports = async () => {
     getAccessToken,
     sendRaw: sendMsg,
     uploadMedia,
+    downloadMedia: downloadTempMedia,
     routePath,
+    splitByBytes,
+    textLimits: TEXT_LIMITS,
   };
 
   sysMethod.startOutLogs(`wxWorkApp 适配器已加载，回调路径：${routePath}`);
@@ -243,6 +298,14 @@ module.exports = async () => {
   }
 
   async function loadGot() {
+    // got 新版本是纯 ESM 包，require 必然失败；先直接 import，
+    // 避免每次启动都因为 require 失败而白跑一遍 npm install
+    try {
+      const mod = await import('got');
+      return mod.default || mod;
+    } catch (err) {
+      // import 拿不到（例如尚未安装）时，再走 require / 自动安装
+    }
     try {
       const mod = require('got');
       return mod.default || mod;
@@ -359,18 +422,83 @@ module.exports = async () => {
     return false;
   }
 
-  function toBncrTextMessage(msg, msgType) {
+  // 用“获取临时素材”接口把 MediaId 对应的媒体下载到本地，返回本地路径；失败返回空字符串。
+  // 图片/语音/文件直接返回内容；视频返回 JSON，其中的 video_url 才是下载地址。
+  async function downloadTempMedia(mediaId, msgType, fileTitle) {
+    if (!mediaId) return '';
+    try {
+      const accessToken = await getAccessToken();
+      const response = await got.get('https://qyapi.weixin.qq.com/cgi-bin/media/get', {
+        searchParams: { access_token: accessToken, media_id: String(mediaId) },
+        responseType: 'buffer',
+        timeout: { request: 30000 },
+      });
+
+      let body = response.body;
+      let headers = response.headers;
+      // 出错时接口返回 JSON（如 MediaId 过期）；视频正常返回的也是 JSON，但带 video_url
+      if (/json/i.test(String(headers['content-type'] || ''))) {
+        const info = JSON.parse(String(body));
+        if (Number(info.errcode) !== 0 || !info.video_url) {
+          throw new Error(`接口返回错误：${JSON.stringify(info)}`.replace(/access_token=[^&\s"']+/gi, 'access_token=***'));
+        }
+        const video = await got.get(info.video_url, { responseType: 'buffer', timeout: { request: 60000 } });
+        body = video.body;
+        headers = video.headers;
+      }
+      if (!body?.length) throw new Error('下载内容为空');
+      if (body.length > MAX_TEMP_MEDIA_BYTES) throw new Error('媒体文件超过 25MB 限制');
+
+      fs.mkdirSync(TEMP_MEDIA_DIR, { recursive: true });
+      const filePath = path.join(TEMP_MEDIA_DIR, `wecom-${Date.now()}-${crypto.randomBytes(4).toString('hex')}-${tempMediaFileName(msgType, fileTitle, headers)}`);
+      fs.writeFileSync(filePath, body);
+      debugLog('[wxWorkApp] 媒体已下载:', filePath, body.length, 'bytes');
+      return filePath;
+    } catch (err) {
+      console.log('[wxWorkApp] 下载媒体失败，退回为文字提示:', String((err && err.message) || err).replace(/access_token=[^&\s"']+/gi, 'access_token=***'));
+      return '';
+    }
+  }
+
+  // 本地文件名：文件类沿用原标题，其余按接口返回的类型取名，都取不到时按消息类型给默认扩展名
+  function tempMediaFileName(msgType, title, headers) {
+    const safe = value => String(value).replace(/[\s\\/:*?"<>|]+/g, '_');
+    const contentType = String(headers?.['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const disposition = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(String(headers?.['content-disposition'] || ''))?.[1] || '';
+    const extByType = {
+      'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp',
+      'audio/amr': 'amr', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/silk': 'silk',
+      'video/mp4': 'mp4',
+    };
+    const ext = path.extname(disposition).slice(1).toLowerCase() || extByType[contentType] || '';
+
+    if (msgType === 'file') {
+      const name = safe(title || disposition || 'file').slice(0, 80);
+      return path.extname(name) ? name : `${name}.${ext || 'bin'}`;
+    }
+    return `${msgType}.${ext || { image: 'jpg', voice: 'amr', video: 'mp4' }[msgType] || 'bin'}`;
+  }
+
+  async function toBncrTextMessage(msg, msgType) {
+    const mediaId = pick(msg, ['MediaId', 'mediaid']) || '';
+    const title = pick(msg, ['Title', 'title']) || '';
+    // 只有 MediaId 的媒体要取回本地，转发时才能作为原文件发出
+    const localPath = ['image', 'voice', 'video', 'file'].includes(msgType) && cfg.downloadMediaOnReceive !== false
+      ? await downloadTempMedia(mediaId, msgType, title)
+      : '';
+
     switch (msgType) {
       case 'text':
         return String(pick(msg, ['Content', 'content']) || '').trim();
       case 'image':
-        return `[图片] ${pick(msg, ['PicUrl', 'picurl']) || pick(msg, ['MediaId', 'mediaid']) || ''}`.trim();
+        // 优先用已下载的本地文件，其次图片地址，最后只剩 MediaId
+        return `[图片] ${localPath || pick(msg, ['PicUrl', 'picurl']) || mediaId}`.trim();
       case 'voice':
-        return `[语音] ${pick(msg, ['MediaId', 'mediaid']) || ''}`.trim();
+        return `[语音] ${localPath || mediaId}`.trim();
       case 'video':
-        return `[视频] ${pick(msg, ['MediaId', 'mediaid']) || ''}`.trim();
+        return `[视频] ${localPath || mediaId}`.trim();
       case 'file':
-        return `[文件] ${pick(msg, ['Title', 'title']) || pick(msg, ['MediaId', 'mediaid']) || ''}`.trim();
+        return localPath ? `[文件] ${localPath} ${title}`.trim() : `[文件] ${title || mediaId}`.trim();
       case 'location': {
         const x = pick(msg, ['Location_X', 'location_x']) || '';
         const y = pick(msg, ['Location_Y', 'location_y']) || '';
@@ -432,7 +560,8 @@ module.exports = async () => {
         break;
       case 'file':
         body.msgtype = 'file';
-        body.file = { media_id: await uploadMedia(replyInfo.path || replyInfo.url || replyInfo.msg, 'file') };
+        // 文件消息沿用传入的 title 作为文件名（转发时保留原始文件名）
+        body.file = { media_id: await uploadMedia(replyInfo.path || replyInfo.url || replyInfo.msg, 'file', replyInfo.title) };
         break;
       case 'text':
       default:
@@ -507,24 +636,26 @@ module.exports = async () => {
     throw new Error(`发送消息失败：${JSON.stringify(json)}`);
   }
 
-  async function uploadMedia(mediaPath, mediaType) {
+  // filename：可选，上传后的文件名（如转发时沿用原始文件名）；不传则取本地文件名
+  async function uploadMedia(mediaPath, mediaType, filename) {
     if (!mediaPath) throw new Error(`发送 ${mediaType} 消息需要 path/url/msg 指向媒体文件`);
 
     const accessToken = await getAccessToken();
     const url = `https://qyapi.weixin.qq.com/cgi-bin/media/upload?access_token=${accessToken}&type=${mediaType}`;
     const form = new FormData();
+    const uploadName = filename ? path.basename(String(filename)) : '';
 
     if (/^https?:\/\//i.test(String(mediaPath))) {
       const response = await got.get(mediaPath, { responseType: 'buffer' });
-      let filename = 'media';
+      let urlName = 'media';
       try {
-        filename = path.basename(new URL(mediaPath).pathname) || filename;
+        urlName = path.basename(new URL(mediaPath).pathname) || urlName;
       } catch (_) {}
-      form.append('media', response.body, { filename });
+      form.append('media', response.body, { filename: uploadName || urlName });
     } else {
       const filePath = path.resolve(String(mediaPath));
       if (!fs.existsSync(filePath)) throw new Error(`媒体文件不存在：${filePath}`);
-      form.append('media', fs.createReadStream(filePath), { filename: path.basename(filePath) });
+      form.append('media', fs.createReadStream(filePath), { filename: uploadName || path.basename(filePath) });
     }
 
     const response = await got.post(url, {
