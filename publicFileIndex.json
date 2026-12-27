@@ -154,6 +154,28 @@
     "id": "wAOS0D6TIOBHib03r3xqCxDF5Ac=",
     "isChatPlugin": false
   },
+  "lWAlNFOzw8To0m8aFFCEScX6uBk=": {
+    "type": "github",
+    "name": "wxWorkApp",
+    "author": "ChatGPT",
+    "team": "jingshui",
+    "version": "1.1.0-stable",
+    "description": "企业微信自建应用适配器：支持回调校验、文本接收、文本/Markdown/图片/语音/视频/文件发送（超长文本自动分段）、应用消息撤回",
+    "classification": [
+      "适配器"
+    ],
+    "filename": "wxWorkApp.js",
+    "fileDir": "/Adapter/wxWorkApp.js",
+    "systemVersionRange": "",
+    "isCron": false,
+    "isAdapter": true,
+    "isMod": false,
+    "isService": false,
+    "isAuthentication": false,
+    "isEncPlugin": false,
+    "id": "lWAlNFOzw8To0m8aFFCEScX6uBk=",
+    "isChatPlugin": false
+  },
   "WqKaJKsunZOU1J3q1DGFigrkdA0=": {
     "type": "github",
     "name": "wxXyo",
@@ -352,10 +374,10 @@
     "id": "GLMtmuDWmcsLWHrUDYy1LU9LZ28=",
     "isChatPlugin": true
   },
-  "i0rJ4tsITjDvdOM2tVqwuRdS+o8=": {
+  "9jeAI+njPbk8assc0j6NMIFpBic=": {
     "type": "github",
     "name": "消息转发",
-    "author": "seven（优化图片消息处理和格式）",
+    "author": "seven",
     "team": "jingshui",
     "version": "5.6.3-stable",
     "description": "多规则独立配置的多平台消息转发：自动识别并转发图片、视频、语音、文件消息，合并转发的聊天记录展开成文字",
@@ -371,7 +393,7 @@
     "isService": false,
     "isAuthentication": false,
     "isEncPlugin": false,
-    "id": "i0rJ4tsITjDvdOM2tVqwuRdS+o8=",
+    "id": "9jeAI+njPbk8assc0j6NMIFpBic=",
     "isChatPlugin": true
   },
   "WDWf+EZYhodsQyEkP5sISTQvMEA=": {
